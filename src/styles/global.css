@@ -143,6 +143,7 @@ input:focus-visible {
 
 .tease {
   position: absolute;
+  top: 0;
   pointer-events: none;
 }
 
@@ -386,7 +387,10 @@ input:focus-visible {
 
 .scan {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 220%;
   pointer-events: none;
   background: linear-gradient(
     180deg,
@@ -397,17 +401,17 @@ input:focus-visible {
     transparent 51%,
     transparent 100%
   );
-  background-size: 100% 220%;
   animation: scan 2.2s cubic-bezier(0.45, 0, 0.55, 1) infinite;
   mix-blend-mode: screen;
+  will-change: transform;
 }
 
 @keyframes scan {
   from {
-    background-position: 0 100%;
+    transform: translateY(-54.5455%);
   }
   to {
-    background-position: 0 0%;
+    transform: translateY(0%);
   }
 }
 
@@ -673,6 +677,7 @@ input:focus-visible {
 .glass-dismiss {
   position: absolute;
   right: 16px;
+  bottom: 12px;
   z-index: 25;
   width: 48px;
   height: 48px;
@@ -691,6 +696,8 @@ input:focus-visible {
 
 .flight {
   position: fixed;
+  top: 0;
+  left: 0;
   z-index: 30;
   pointer-events: none;
 }

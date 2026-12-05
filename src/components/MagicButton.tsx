@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { memo, useEffect, useRef, useState } from 'react'
+import { AnimatePresence, m, useReducedMotion } from 'motion/react'
 import type { MotionValue } from 'motion/react'
 
 // The Magic button, as CardPager draws it: a 48pt liquid-glass disc centred on
@@ -91,12 +91,22 @@ interface Props {
 
 type Row = { key: string; label: string; icon?: React.ReactNode; checked?: boolean; drill?: boolean; back?: boolean; pick: () => void }
 
-export function MagicButton({ mode, busy, opacity, onTap, onArm }: Props) {
+export const MagicButton = memo(function MagicButton({ mode, busy, opacity, onTap, onArm }: Props) {
   const reduced = useReducedMotion()
   const [open, setOpen] = useState<null | 'main' | 'translate'>(null)
   const [hot, setHot] = useState<string | null>(null)
   const hold = useRef<{ timer: number; opened: boolean; slid: boolean; x: number; y: number } | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(
+    () => () => {
+      if (hold.current) {
+        clearTimeout(hold.current.timer)
+        hold.current = null
+      }
+    },
+    [],
+  )
 
   const close = () => {
     setOpen(null)
@@ -147,7 +157,7 @@ export function MagicButton({ mode, busy, opacity, onTap, onArm }: Props) {
 
   return (
     <div className="magic-btn-wrap">
-      <motion.button
+      <m.button
         type="button"
         className="magic-btn"
         aria-label={mode.kind === 'translate' ? 'Translate' : mode.kind === 'camera' ? 'Camera' : 'Rewrite'}
@@ -206,11 +216,11 @@ export function MagicButton({ mode, busy, opacity, onTap, onArm }: Props) {
         onContextMenu={(e) => e.preventDefault()}
       >
         {busy ? <span className="magic-spin" /> : glyphFor(mode)}
-      </motion.button>
+      </m.button>
 
       <AnimatePresence>
         {open && (
-          <motion.div
+          <m.div
             ref={menuRef}
             key="menu"
             className="magic-menu"
@@ -238,9 +248,9 @@ export function MagicButton({ mode, busy, opacity, onTap, onArm }: Props) {
                 {!r.drill && !r.back && r.icon && r.checked && <Check />}
               </button>
             ))}
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
     </div>
   )
-}
+})

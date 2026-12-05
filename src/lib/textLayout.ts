@@ -133,6 +133,16 @@ export interface LayoutResult {
   lines: string[]
 }
 
+const LAYOUT_CACHE_MAX = 64
+const _layoutCache = new Map<string, LayoutResult>()
+let _fontListenerBound = false
+
+function ensureFontCacheInvalidation(): void {
+  if (_fontListenerBound || typeof document === 'undefined' || !document.fonts?.addEventListener) return
+  _fontListenerBound = true
+  document.fonts.addEventListener('loadingdone', () => _layoutCache.clear())
+}
+
 export function layoutCardText(opts: LayoutOptions): LayoutResult {
   const {
     text,
@@ -150,19 +160,31 @@ export function layoutCardText(opts: LayoutOptions): LayoutResult {
     return { fontSize: maxFont, lineHeight: Math.round(maxFont * lhRatio), lines: [] }
   }
 
+  ensureFontCacheInvalidation()
+  const cacheKey = `${text}\0${fontFamily}\0${fontWeight}\0${innerW}\0${availH}\0${maxFont}\0${minFont}\0${lhRatio}`
+  const cached = _layoutCache.get(cacheKey)
+  if (cached) {
+    // Refresh LRU recency.
+    _layoutCache.delete(cacheKey)
+    _layoutCache.set(cacheKey, cached)
+    return cached
+  }
+
   // 2. Trailing-newline sentinel: a trailing blank line must count for height.
   const sentinelApplied = text.endsWith('\n')
   const measureText = sentinelApplied ? text + 'M' : text
 
   const ctx = measureCtx()
 
+  // Pre-split once across all binary-search iterations and final wrap.
+  const paragraphs = measureText.split('\n').map((para) => para.split(/\s+/).filter((w) => w.length > 0))
+
   // 3. Greedy word wrap at a candidate size (honours explicit \n; an
   //    over-wide single word stays on its own line).
   const wrapAt = (size: number): string[] => {
     setFont(ctx, size, fontWeight, fontFamily)
     const out: string[] = []
-    for (const para of measureText.split('\n')) {
-      const words = para.split(/\s+/).filter((w) => w.length > 0)
+    for (const words of paragraphs) {
       if (words.length === 0) {
         out.push('')
         continue
@@ -183,25 +205,52 @@ export function layoutCardText(opts: LayoutOptions): LayoutResult {
   }
 
   const lineHeightAt = (size: number): number => Math.round(size * lhRatio)
-  // 5. fits(size) = wrappedHeight(size) <= availH
-  const fits = (size: number): boolean => wrapAt(size).length * lineHeightAt(size) <= availH
+
+  // 5. fits(size) = wrappedHeight(size) <= availH, with early exit and no array allocations.
+  const fits = (size: number): boolean => {
+    const lh = lineHeightAt(size)
+    if (lh > availH) return false
+    setFont(ctx, size, fontWeight, fontFamily)
+    let lineCount = 0
+    for (const words of paragraphs) {
+      if (words.length === 0) {
+        if (++lineCount * lh > availH) return false
+        continue
+      }
+      let line = ''
+      for (const w of words) {
+        const cand = line === '' ? w : line + ' ' + w
+        if (line === '' || ctx.measureText(cand).width <= innerW) {
+          line = cand
+        } else {
+          if (++lineCount * lh > availH) return false
+          line = w
+        }
+      }
+      if (++lineCount * lh > availH) return false
+    }
+    return true
+  }
 
   // 4. Width cap: longest token measured at 16pt → 16 * innerW / wordW.
   //    Escape hatch: single token > 24 chars with no spaces (URL / CJK run).
   let widthCap = maxFont
   {
-    const tokens = measureText.split(/\s+/).filter((t) => t.length > 0)
     setFont(ctx, WORD_MEASURE_FONT, fontWeight, fontFamily)
     let wordW = 0
     let longest = ''
-    for (const t of tokens) {
-      const w = ctx.measureText(t).width
-      if (w > wordW) {
-        wordW = w
-        longest = t
+    let tokenCount = 0
+    for (const words of paragraphs) {
+      for (const t of words) {
+        tokenCount++
+        const w = ctx.measureText(t).width
+        if (w > wordW) {
+          wordW = w
+          longest = t
+        }
       }
     }
-    const escapeHatch = tokens.length === 1 && longest.length > 24
+    const escapeHatch = tokenCount === 1 && longest.length > 24
     if (wordW > 0 && !escapeHatch) {
       widthCap = (WORD_MEASURE_FONT * innerW) / wordW
     }
@@ -230,7 +279,13 @@ export function layoutCardText(opts: LayoutOptions): LayoutResult {
     lines[lines.length - 1] = ''
   }
 
-  return { fontSize: finalSize, lineHeight: Math.round(finalSize * lhRatio), lines }
+  const layout: LayoutResult = { fontSize: finalSize, lineHeight: Math.round(finalSize * lhRatio), lines }
+  if (_layoutCache.size >= LAYOUT_CACHE_MAX) {
+    const oldest = _layoutCache.keys().next().value
+    if (oldest !== undefined) _layoutCache.delete(oldest)
+  }
+  _layoutCache.set(cacheKey, layout)
+  return layout
 }
 
 // ---------------------------------------------------------------------------

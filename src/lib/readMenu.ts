@@ -6,6 +6,7 @@ const MAX_EDGE = 1568
 export function downscale(source: HTMLVideoElement | HTMLImageElement): Photo {
   const sw = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth
   const sh = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight
+  if (sw <= 0 || sh <= 0) throw new Error('image not ready')
   const k = Math.min(1, MAX_EDGE / Math.max(sw, sh))
   const width = Math.round(sw * k)
   const height = Math.round(sh * k)
@@ -15,7 +16,11 @@ export function downscale(source: HTMLVideoElement | HTMLImageElement): Photo {
   const ctx = canvas.getContext('2d')
   if (!ctx) throw new Error('canvas unavailable')
   ctx.drawImage(source, 0, 0, width, height)
-  return { src: canvas.toDataURL('image/jpeg', 0.85), width, height }
+  const src = canvas.toDataURL('image/jpeg', 0.85)
+  // Release GPU/bitmap backing store immediately (important on iOS WebKit).
+  canvas.width = 0
+  canvas.height = 0
+  return { src, width, height }
 }
 
 export type ReadError = 'no-server' | 'no-key' | 'bad-key' | 'rate-limit' | 'refusal' | 'api-error' | 'nothing-found'
@@ -128,15 +133,74 @@ export async function readMenu(
   const decoder = new TextDecoder()
   let text = ''
   let emitted = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    text += decoder.decode(value, { stream: true })
-    const items = completedItems(text)
-    for (; emitted < items.length; emitted++) {
-      const item = toItem(items[emitted], emitted, photo)
-      if (item) onItem(item)
+  // Incremental O(N) scanner state across chunks so completed items are only parsed once.
+  let foundArray = false
+  let doneArray = false
+  let cursor = 0
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let objStart = -1
+
+  const scan = () => {
+    if (doneArray) return
+    if (!foundArray) {
+      const key = text.indexOf('"items"')
+      if (key < 0) return
+      const start = text.indexOf('[', key)
+      if (start < 0) return
+      foundArray = true
+      cursor = start + 1
     }
+    for (; cursor < text.length; cursor++) {
+      const c = text[cursor]
+      if (inString) {
+        if (escaped) escaped = false
+        else if (c === '\\') escaped = true
+        else if (c === '"') inString = false
+        continue
+      }
+      if (c === '"') inString = true
+      else if (c === '{') {
+        if (depth === 0) objStart = cursor
+        depth++
+      } else if (c === '}') {
+        depth--
+        if (depth === 0 && objStart >= 0) {
+          try {
+            const raw = JSON.parse(text.slice(objStart, cursor + 1)) as RawItem
+            const item = toItem(raw, emitted, photo)
+            if (item) {
+              emitted++
+              onItem(item)
+            }
+          } catch {
+            // Malformed fragment: skip it, keep reading.
+          }
+          objStart = -1
+        }
+      } else if (c === ']' && depth === 0) {
+        doneArray = true
+        break
+      }
+    }
+  }
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      text += decoder.decode(value, { stream: true })
+      scan()
+    }
+    const remainder = decoder.decode()
+    if (remainder) {
+      text += remainder
+      scan()
+    }
+  } finally {
+    if (signal.aborted) reader.cancel().catch(() => {})
+    else reader.releaseLock()
   }
 
   const tail = text.lastIndexOf('\u0000')

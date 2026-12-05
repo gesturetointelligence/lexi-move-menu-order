@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { animate, motion, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform } from 'motion/react'
+import { memo, useEffect, useRef, useState } from 'react'
+import { animate, m, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform } from 'motion/react'
 import type { MotionValue } from 'motion/react'
 import { MagicCard, fitCardText } from './MagicCard'
 import { BROWSE_TAIL, GAP } from '../hooks/useGeometry'
@@ -76,7 +76,6 @@ export function CardCanvas(props: Props) {
   const reduced = useReducedMotion()
   const n = cards.length
   const anchor = n * g.step
-  const kbH = g.trayBlock
   const draft = !!active.text && !props.hideActiveText
   const browseEnd = n === 0 ? 0 : Math.max(0, g.topY + (n - 1) * g.step + g.cardH - g.vh + BROWSE_BOTTOM_MARGIN)
 
@@ -87,18 +86,44 @@ export function CardCanvas(props: Props) {
     anim.current = reduced ? (pos.set(target), null) : animate(pos, target, t)
   }
 
-  // Keep live values in a ref for the gesture handlers.
-  const live = useRef({ anchor, browseEnd, writing, draft, n, dismissBlocked: props.dismissBlocked })
-  live.current = { anchor, browseEnd, writing, draft, n, dismissBlocked: props.dismissBlocked }
+  // Keep live values and latest callbacks in a ref for stable gesture handlers.
+  const live = useRef({
+    anchor,
+    browseEnd,
+    writing,
+    draft,
+    n,
+    dismissBlocked: props.dismissBlocked,
+    g,
+    cards,
+    active,
+    props,
+  })
+  live.current = {
+    anchor,
+    browseEnd,
+    writing,
+    draft,
+    n,
+    dismissBlocked: props.dismissBlocked,
+    g,
+    cards,
+    active,
+    props,
+  }
 
   // ---- Rest targets: every mode change and every commit names its rest ----
-  const prev = useRef({ writing, n })
+  const prev = useRef({ writing, n, anchor })
   useEffect(() => {
     const was = prev.current
-    prev.current = { writing, n }
+    prev.current = { writing, n, anchor }
     if (writing && !was.writing) to(anchor, KB_TIMING) // recall: glide on the tray's clock
     else if (writing && n !== was.n) to(anchor) // commit: the anchor moves one step
-    else if (!writing) {
+    else if (writing && anchor !== was.anchor) {
+      // Viewport resized while writing: keep the active card aligned at the new anchor.
+      anim.current?.stop()
+      pos.set(anchor)
+    } else if (!writing) {
       // Browsing's only rest region is [0, browseEnd]: the dismissal glide, or a card deleted under the end.
       const at = pos.get()
       if (at > browseEnd) to(browseEnd)
@@ -106,6 +131,8 @@ export function CardCanvas(props: Props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [writing, n, anchor, browseEnd])
+
+  useEffect(() => () => anim.current?.stop(), [])
 
   // ---- Drag: one gesture engine for both modes ----
   const drag = useRef<{
@@ -123,157 +150,170 @@ export function CardCanvas(props: Props) {
   } | null>(null)
   const [tease, setTease] = useState(false)
 
-  const velocity = () => {
-    const s = drag.current?.last ?? []
-    if (s.length < 2) return 0
-    const a = s[0]
-    const b = s[s.length - 1]
-    return (b.y - a.y) / Math.max(1, b.t - a.t) // pt/ms, +down
+  // Two-finger pinch out presents the card under the fingers.
+  const touches = useRef(new Map<number, { x: number; y: number }>())
+  const pinch0 = useRef<number | null>(null)
+  const presentAt = (clientY: number) => {
+    const L = live.current
+    const idx = Math.floor((clientY - L.g.oy - L.g.topY + pos.get()) / L.g.step)
+    const all = L.writing ? [...L.cards, L.active] : L.cards
+    const card = all[Math.min(Math.max(idx, 0), all.length - 1)]
+    if (card?.text) L.props.onPresent(card.id)
   }
+
+  // Stable drag listener pair so window listeners never read stale props or leak on unmount.
+  const dragCleanupRef = useRef<(() => void) | null>(null)
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (!e.isPrimary || drag.current) return
     anim.current?.stop()
     const L = live.current
+    const startPos = pos.get()
     drag.current = {
       id: e.pointerId,
       x0: e.clientX,
       axis: null,
       lastX: [{ t: e.timeStamp, x: e.clientX }],
       y0: e.clientY,
-      pos0: pos.get(),
+      pos0: startPos,
       last: [{ t: e.timeStamp, y: e.clientY }],
       moved: false,
-      minPos: pos.get(),
+      minPos: startPos,
       // The tease and recall are armed only by a drag that starts inside browse's rest region.
-      armed: !L.writing && pos.get() <= L.browseEnd + 4,
+      armed: !L.writing && startPos <= L.browseEnd + 4,
       trayFollow: false,
     }
     setTease(drag.current.armed)
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
-  }
 
-  const onMove = (e: PointerEvent) => {
-    const d = drag.current
-    if (!d || e.pointerId !== d.id) return
-    const dy = e.clientY - d.y0
-    const dx = e.clientX - d.x0
-    if (!d.moved && Math.hypot(dx, dy) < 6) return
-    d.moved = true
-    // One pan, two axes, as in Magic: horizontal is the new-thread swipe, vertical the cards.
-    if (!d.axis) d.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y'
-    if (d.axis === 'x') {
-      d.lastX.push({ t: e.timeStamp, x: e.clientX })
-      if (d.lastX.length > 5) d.lastX.shift()
-      props.newX.set(Math.min(g.colW, Math.max(0, g.colW + Math.min(0, dx))))
-      return
-    }
-    d.last.push({ t: e.timeStamp, y: e.clientY })
-    if (d.last.length > 5) d.last.shift()
-    const L = live.current
-    let next = d.pos0 - dy
-    if (L.writing) {
-      // Writing overscroll is capped at half a card, then rubber-bands.
-      const cap = L.anchor + g.step / 2
-      if (next > cap) next = cap + rubber(next - cap, g.step)
-      if (next < 0) next = -rubber(-next, g.vh)
-      // Interactive dismiss: once the finger crosses the tray's top edge, the tray follows it.
-      const trayTop = g.vh - kbH
-      const y = e.clientY - g.oy
-      if (!L.dismissBlocked && y > trayTop) {
-        d.trayFollow = true
-        kb.set(clamp01(1 - (y - trayTop) / kbH))
-      } else if (d.trayFollow) kb.set(1)
-    } else {
-      if (next < 0) next = -rubber(-next, g.vh)
-      if (next > L.browseEnd) next = L.browseEnd + rubber(next - L.browseEnd, g.vh)
-    }
-    d.minPos = Math.min(d.minPos, next)
-    pos.set(next)
-  }
-
-  const onUp = (e: PointerEvent) => {
-    const d = drag.current
-    if (!d || e.pointerId !== d.id) return
-    drag.current = null
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', onUp)
-    window.removeEventListener('pointercancel', onUp)
-    if (!d.moved) return
-    if (d.axis === 'x') {
-      const a = d.lastX[0]
-      const z = d.lastX[d.lastX.length - 1]
-      const vx = ((z.x - a.x) / Math.max(1, z.t - a.t)) * 1000 // px/s
-      if (commitsNewThread(g.colW - props.newX.get(), g.colW, vx)) props.onNewThread()
-      else animate(props.newX, g.colW, NEW_THREAD_HOME_SPRING)
-      return
-    }
-    const L = live.current
-    const vy = velocity() // +down
-    const at = pos.get()
-
-    if (L.writing) {
-      if (d.trayFollow && kb.get() < 1) {
-        if (vy > 0.3 || kb.get() < 0.5) props.onDismiss()
-        else animate(kb, 1, KB_TIMING)
-        if (at > L.anchor) to(L.anchor)
+    const onMove = (ev: PointerEvent) => {
+      const d = drag.current
+      if (!d || ev.pointerId !== d.id) return
+      const dy = ev.clientY - d.y0
+      const dx = ev.clientX - d.x0
+      if (!d.moved && Math.hypot(dx, dy) < 6) return
+      d.moved = true
+      const cur = live.current
+      // One pan, two axes, as in Magic: horizontal is the new-thread swipe, vertical the cards.
+      if (!d.axis) d.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y'
+      if (d.axis === 'x') {
+        d.lastX.push({ t: ev.timeStamp, x: ev.clientX })
+        if (d.lastX.length > 5) d.lastX.shift()
+        cur.props.newX.set(Math.min(cur.g.colW, Math.max(0, cur.g.colW + Math.min(0, dx))))
         return
       }
-      const p = (at - L.anchor) / g.step
-      const browsedDown = d.minPos < L.anchor - 0.25 * g.step
-      if (browsedDown) {
-        if (at > L.anchor) to(L.anchor)
-        else if (at < 0) to(0)
-        return
+      d.last.push({ t: ev.timeStamp, y: ev.clientY })
+      if (d.last.length > 5) d.last.shift()
+      let next = d.pos0 - dy
+      if (cur.writing) {
+        // Writing overscroll is capped at half a card, then rubber-bands.
+        const cap = cur.anchor + cur.g.step / 2
+        if (next > cap) next = cap + rubber(next - cap, cur.g.step)
+        if (next < 0) next = -rubber(-next, cur.g.vh)
+        // Interactive dismiss: once the finger crosses the tray's top edge, the tray follows it.
+        const trayTop = cur.g.vh - cur.g.trayBlock
+        const y = ev.clientY - cur.g.oy
+        if (!cur.dismissBlocked && y > trayTop) {
+          d.trayFollow = true
+          cur.props.kb.set(clamp01(1 - (y - trayTop) / cur.g.trayBlock))
+        } else if (d.trayFollow) cur.props.kb.set(1)
+      } else {
+        if (next < 0) next = -rubber(-next, cur.g.vh)
+        if (next > cur.browseEnd) next = cur.browseEnd + rubber(next - cur.browseEnd, cur.g.vh)
       }
-      if (p >= COMMIT_FRACTION || -vy > COMMIT_VELOCITY) {
-        if (L.draft) {
-          navigator.vibrate?.(10)
-          props.onCommit() // the anchor moves +step; the rest effect glides there
-        } else {
-          // Dispose: the blank placeholder at p=1 is pixel-identical to the blank editor at the anchor.
-          anim.current?.stop()
-          const c = animate(pos, L.anchor + g.step, TIMING)
-          anim.current = c
-          c.then(() => pos.set(live.current.anchor))
-        }
-        return
-      }
-      to(L.anchor)
-      return
+      d.minPos = Math.min(d.minPos, next)
+      pos.set(next)
     }
 
-    // Browsing.
-    const past = at - L.browseEnd
-    if (d.armed && (past > RECALL_OVERSCROLL || (past > RECALL_FLICK_PAST && -vy > RECALL_VELOCITY))) {
-      props.onRecall()
-      return
-    }
-    setTease(false)
-    anim.current?.stop()
-    anim.current = animate(pos, at, {
-      type: 'inertia',
-      velocity: -vy * 1000,
-      min: 0,
-      max: L.browseEnd,
-      power: 0.8,
-      timeConstant: 325,
-      bounceStiffness: 300,
-      bounceDamping: 32,
-    })
-  }
-
-  useEffect(
-    () => () => {
+    const detach = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  )
+      dragCleanupRef.current = null
+    }
+
+    const onUp = (ev: PointerEvent) => {
+      touches.current.delete(ev.pointerId)
+      if (touches.current.size < 2) pinch0.current = null
+      const d = drag.current
+      if (!d || ev.pointerId !== d.id) return
+      drag.current = null
+      detach()
+      if (!d.moved) {
+        if (d.armed) setTease(false)
+        return
+      }
+      const cur = live.current
+      if (d.axis === 'x') {
+        if (d.armed) setTease(false)
+        const a = d.lastX[0]
+        const z = d.lastX[d.lastX.length - 1]
+        const vx = ((z.x - a.x) / Math.max(1, z.t - a.t)) * 1000 // px/s
+        if (commitsNewThread(cur.g.colW - cur.props.newX.get(), cur.g.colW, vx)) cur.props.onNewThread()
+        else animate(cur.props.newX, cur.g.colW, NEW_THREAD_HOME_SPRING)
+        return
+      }
+      const s = d.last
+      const vy = s.length < 2 ? 0 : (s[s.length - 1].y - s[0].y) / Math.max(1, s[s.length - 1].t - s[0].t) // pt/ms, +down
+      const at = pos.get()
+
+      if (cur.writing) {
+        if (d.trayFollow && cur.props.kb.get() < 1) {
+          if (vy > 0.3 || cur.props.kb.get() < 0.5) cur.props.onDismiss()
+          else animate(cur.props.kb, 1, KB_TIMING)
+          if (at > cur.anchor) to(cur.anchor)
+          return
+        }
+        const p = (at - cur.anchor) / cur.g.step
+        const browsedDown = d.minPos < cur.anchor - 0.25 * cur.g.step
+        if (browsedDown) {
+          if (at > cur.anchor) to(cur.anchor)
+          else if (at < 0) to(0)
+          return
+        }
+        if (p >= COMMIT_FRACTION || -vy > COMMIT_VELOCITY) {
+          if (cur.draft) {
+            navigator.vibrate?.(10)
+            cur.props.onCommit() // the anchor moves +step; the rest effect glides there
+          } else {
+            // Dispose: the blank placeholder at p=1 is pixel-identical to the blank editor at the anchor.
+            anim.current?.stop()
+            const c = animate(pos, cur.anchor + cur.g.step, TIMING)
+            anim.current = c
+            c.then(() => pos.set(live.current.anchor))
+          }
+          return
+        }
+        to(cur.anchor)
+        return
+      }
+
+      // Browsing.
+      const past = at - cur.browseEnd
+      if (d.armed && (past > RECALL_OVERSCROLL || (past > RECALL_FLICK_PAST && -vy > RECALL_VELOCITY))) {
+        cur.props.onRecall()
+        return
+      }
+      setTease(false)
+      anim.current?.stop()
+      anim.current = animate(pos, at, {
+        type: 'inertia',
+        velocity: -vy * 1000,
+        min: 0,
+        max: cur.browseEnd,
+        power: 0.8,
+        timeConstant: 325,
+        bounceStiffness: 300,
+        bounceDamping: 32,
+      })
+    }
+
+    dragCleanupRef.current = detach
+    window.addEventListener('pointermove', onMove, { passive: true })
+    window.addEventListener('pointerup', onUp, { passive: true })
+    window.addEventListener('pointercancel', onUp, { passive: true })
+  }
+
+  useEffect(() => () => dragCleanupRef.current?.(), [])
 
   // Desktop: wheel scrolls in browse; a trackpad pinch presents.
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -286,6 +326,7 @@ export function CardCanvas(props: Props) {
     if (!el) return
     const onWheel = (e: WheelEvent) => {
       e.preventDefault()
+      const cur = live.current
       if (e.ctrlKey) {
         wheelScale.current *= Math.exp(-e.deltaY / 100)
         if (wheelScale.current > 1.1) {
@@ -299,28 +340,28 @@ export function CardCanvas(props: Props) {
         swipeX.current = e.deltaX > 0 ? swipeX.current + e.deltaX : 0
         if (swipeX.current > 120) {
           swipeX.current = 0
-          props.onNewThread()
+          cur.props.onNewThread()
         }
         return
       }
-      if (live.current.writing) {
+      if (cur.writing) {
         // A trackpad's scroll-down is the drag-down: past a notch, the drawer goes.
         wheelPull.current = e.deltaY < 0 ? wheelPull.current - e.deltaY : 0
-        if (wheelPull.current > 80 && !live.current.dismissBlocked) {
+        if (wheelPull.current > 80 && !cur.dismissBlocked) {
           wheelPull.current = 0
-          props.onDismiss()
+          cur.props.onDismiss()
         }
         // …and its scroll-up is the swipe up: past a notch, the card commits.
         wheelPush.current = e.deltaY > 0 ? wheelPush.current + e.deltaY : 0
-        if (wheelPush.current > 120 && live.current.draft) {
+        if (wheelPush.current > 120 && cur.draft) {
           wheelPush.current = 0
           navigator.vibrate?.(10)
-          props.onCommit()
+          cur.props.onCommit()
         }
         return
       }
       anim.current?.stop()
-      pos.set(Math.min(live.current.browseEnd, Math.max(0, pos.get() + e.deltaY)))
+      pos.set(Math.min(cur.browseEnd, Math.max(0, pos.get() + e.deltaY)))
     }
     const stop = (e: Event) => e.preventDefault()
     el.addEventListener('wheel', onWheel, { passive: false })
@@ -329,23 +370,14 @@ export function CardCanvas(props: Props) {
       el.removeEventListener('wheel', onWheel)
       el.removeEventListener('gesturestart', stop)
     }
-  })
-
-  // Two-finger pinch out presents the card under the fingers.
-  const touches = useRef(new Map<number, { x: number; y: number }>())
-  const pinch0 = useRef<number | null>(null)
-  const presentAt = (clientY: number) => {
-    const idx = Math.floor((clientY - g.oy - g.topY + pos.get()) / g.step)
-    const all = live.current.writing ? [...cards, active] : cards
-    const card = all[Math.min(Math.max(idx, 0), all.length - 1)]
-    if (card?.text) props.onPresent(card.id)
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Strip position, and the tease overlay pinned to the editor's slot.
   const stripY = useTransform(pos, (v) => -v)
   const teaseOpacity = useTransform(pos, (v) => (tease ? clamp01((v - browseEnd) / RECALL_DRAG) : 0))
   const teaseScale = useTransform(teaseOpacity, (o) => 0.94 + 0.06 * o)
-  const teaseTop = useTransform(pos, (v) => g.topY + n * g.step - v)
+  const teaseY = useTransform(pos, (v) => g.topY + n * g.step - v)
   useMotionValueEvent(kb, 'change', (v) => {
     if (v >= 0.999 && tease) setTease(false)
   })
@@ -385,25 +417,49 @@ export function CardCanvas(props: Props) {
         pinch0.current = null
       }}
     >
-      <motion.div className="strip" style={{ y: stripY, paddingTop: g.topY, paddingLeft: GAP, paddingRight: GAP }}>
+      <m.div className="strip" style={{ y: stripY, paddingTop: g.topY, paddingLeft: GAP, paddingRight: GAP }}>
         {cards.map((c, i) => (
-          <CommittedSlot key={c.id} card={c} i={i} {...slotShared(props, i, editing, setEditing, reduced)} pos={pos} />
+          <CommittedSlot
+            key={c.id}
+            card={c}
+            i={i}
+            g={g}
+            kb={kb}
+            n={n}
+            pos={pos}
+            isEditing={editing === c.id}
+            isDissolving={props.dissolving === c.id}
+            reduced={!!reduced}
+            setEditing={setEditing}
+            onEdit={props.onEdit}
+            onDelete={props.onDelete}
+            onMenu={props.onMenu}
+            onDissolved={props.onDissolved}
+          />
         ))}
         {/* The writing surface, and the blank placeholder that rises behind a commit. */}
-        <EditorSlot key={active.id} {...props} pos={pos} draft={draft} editing={editing} setEditing={setEditing} />
+        <EditorSlot
+          key={active.id}
+          {...props}
+          pos={pos}
+          draft={draft}
+          reduced={!!reduced}
+          editing={editing}
+          setEditing={setEditing}
+        />
         {writing && <PlaceholderSlot g={g} pos={pos} anchor={anchor} />}
-      </motion.div>
+      </m.div>
 
       {!writing && n > 0 && (
         <>
           {/* Recall tease: a full card rising past the end, following the finger. */}
-          <motion.div
+          <m.div
             className="tease"
             aria-hidden="true"
-            style={{ top: teaseTop, left: GAP, opacity: teaseOpacity, scale: teaseScale }}
+            style={{ y: teaseY, left: GAP, opacity: teaseOpacity, scale: teaseScale }}
           >
             <MagicCard text="" width={g.cardW} height={g.cardH} />
-          </motion.div>
+          </m.div>
           {/* Short thread, no scroll range: a transparent tap zone to add a card. */}
           {browseEnd <= 0 && (
             <button
@@ -422,27 +478,21 @@ export function CardCanvas(props: Props) {
 
 // ---- Slots ----
 
-function slotShared(
-  p: Props,
-  _i: number,
-  editing: string | null,
-  setEditing: (id: string | null) => void,
-  reduced: boolean | null,
-) {
-  return { g: p.g, kb: p.kb, n: p.cards.length, p, editing, setEditing, reduced: !!reduced }
-}
-
-function CommittedSlot({
+const CommittedSlot = memo(function CommittedSlot({
   card,
   i,
   g,
   kb,
   n,
   pos,
-  p,
-  editing,
-  setEditing,
+  isEditing,
+  isDissolving,
   reduced,
+  setEditing,
+  onEdit,
+  onDelete,
+  onMenu,
+  onDissolved,
 }: {
   card: Card
   i: number
@@ -450,10 +500,14 @@ function CommittedSlot({
   kb: MotionValue<number>
   n: number
   pos: MotionValue<number>
-  p: Props
-  editing: string | null
-  setEditing: (id: string | null) => void
+  isEditing: boolean
+  isDissolving: boolean
   reduced: boolean
+  setEditing: (id: string | null) => void
+  onEdit: (id: string, text: string) => void
+  onDelete: (id: string) => void
+  onMenu: (id: string) => void
+  onDissolved: (id: string) => void
 }) {
   const anchor = n * g.step
   const opacity = useTransform([pos, kb], ([v, k]: number[]) => {
@@ -468,30 +522,31 @@ function CommittedSlot({
       text={card.text}
       g={g}
       opacity={opacity}
-      editing={editing === card.id}
-      dissolving={p.dissolving === card.id}
+      editing={isEditing}
+      dissolving={isDissolving}
       reduced={reduced}
       onDoubleTap={() => setEditing(card.id)}
-      onLongPress={() => p.onMenu(card.id)}
+      onLongPress={() => onMenu(card.id)}
       onEditDone={(t) => {
         setEditing(null)
-        if (t.trim()) p.onEdit(card.id, t)
-        else p.onDelete(card.id)
+        if (t.trim()) onEdit(card.id, t)
+        else onDelete(card.id)
       }}
-      onDissolved={() => p.onDissolved(card.id)}
+      onDissolved={() => onDissolved(card.id)}
     />
   )
-}
+})
 
 function EditorSlot(
   props: Props & {
     pos: MotionValue<number>
     draft: boolean
+    reduced: boolean
     editing: string | null
     setEditing: (id: string | null) => void
   },
 ) {
-  const { g, cards, active, kb, pos, draft } = props
+  const { g, cards, active, kb, pos, draft, reduced } = props
   const n = cards.length
   const anchor = n * g.step
   const opacity = useTransform([pos, kb], ([v, k]: number[]) => {
@@ -508,7 +563,6 @@ function EditorSlot(
     const rise = draft ? 1 : clamp01((v - anchor) / g.step + 1)
     return clamp01(1 - pp / 0.45) * rise
   })
-  const reduced = useReducedMotion()
   return (
     <Slot
       id={active.id}
@@ -525,7 +579,7 @@ function EditorSlot(
       }
       editing={props.editing === active.id}
       dissolving={props.dissolving === active.id}
-      reduced={!!reduced}
+      reduced={reduced}
       onDoubleTap={() => active.text && props.setEditing(active.id)}
       onLongPress={() => active.text && props.onMenu(active.id)}
       onEditDone={(t) => {
@@ -538,15 +592,15 @@ function EditorSlot(
   )
 }
 
-function PlaceholderSlot({ g, pos, anchor }: { g: Geometry; pos: MotionValue<number>; anchor: number }) {
+const PlaceholderSlot = memo(function PlaceholderSlot({ g, pos, anchor }: { g: Geometry; pos: MotionValue<number>; anchor: number }) {
   const pp = useTransform(pos, (v) => clamp01((v - anchor) / g.step))
   const scale = useTransform(pp, (v) => 0.92 + 0.08 * v)
   return (
-    <motion.div className="slot" style={{ height: g.cardH, marginBottom: GAP, opacity: pp, scale }} aria-hidden="true">
+    <m.div className="slot" style={{ height: g.cardH, marginBottom: GAP, opacity: pp, scale }} aria-hidden="true">
       <MagicCard text="" width={g.cardW} height={g.cardH} caret />
-    </motion.div>
+    </m.div>
   )
-}
+})
 
 interface SlotProps {
   id: string
@@ -570,9 +624,19 @@ function Slot({ id, text, g, opacity, scale, caret, shimmer, overlay, editing, d
   const press = useRef<{ x: number; y: number; timer: number; long: boolean } | null>(null)
   const lastTap = useRef(0)
 
+  useEffect(
+    () => () => {
+      if (press.current) {
+        clearTimeout(press.current.timer)
+        press.current = null
+      }
+    },
+    [],
+  )
+
   return (
-    <motion.div className="slot" data-slot={id} style={{ height: g.cardH, marginBottom: GAP, opacity, scale }}>
-      <motion.div
+    <m.div className="slot" data-slot={id} style={{ height: g.cardH, marginBottom: GAP, opacity, scale }}>
+      <m.div
         animate={dissolving ? { opacity: 0, scale: 0.88 } : { opacity: 1, scale: 1 }}
         transition={reduced ? { duration: 0 } : { duration: DISSOLVE_MS / 1000, ease: 'easeOut' }}
         onAnimationComplete={() => dissolving && on.onDissolved()}
@@ -623,8 +687,8 @@ function Slot({ id, text, g, opacity, scale, caret, shimmer, overlay, editing, d
           {editing && <CardEditor initial={text} width={g.cardW} height={g.cardH} onDone={on.onEditDone} />}
         </MagicCard>
         {overlay}
-      </motion.div>
-    </motion.div>
+      </m.div>
+    </m.div>
   )
 }
 

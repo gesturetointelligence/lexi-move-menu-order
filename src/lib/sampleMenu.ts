@@ -42,7 +42,11 @@ const SECTIONS: { title: string; entries: Entry[] }[] = [
   },
 ]
 
+let cachedSample: { photo: Photo; items: MenuItem[] } | null = null
+
 export function drawSampleMenu(): { photo: Photo; items: MenuItem[] } {
+  if (cachedSample) return cachedSample
+
   const canvas = document.createElement('canvas')
   canvas.width = W
   canvas.height = H
@@ -58,10 +62,12 @@ export function drawSampleMenu(): { photo: Photo; items: MenuItem[] } {
   ctx.fillRect(0, 0, W, H)
   let seed = 7
   const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647)
+  ctx.fillStyle = 'rgb(80,60,30)'
   for (let i = 0; i < 9000; i++) {
-    ctx.fillStyle = `rgba(80,60,30,${rand() * 0.05})`
+    ctx.globalAlpha = rand() * 0.05
     ctx.fillRect(rand() * W, rand() * H, 2, 2)
   }
+  ctx.globalAlpha = 1
 
   const ink = '#2a2420'
   const serif = 'Georgia, "Times New Roman", serif'
@@ -125,5 +131,9 @@ export function drawSampleMenu(): { photo: Photo; items: MenuItem[] } {
   ctx.fillStyle = 'rgba(42,36,32,0.7)'
   ctx.fillText('Oat, soy and almond milk available. Ask us about gluten free.', W / 2, H - 70)
 
-  return { photo: { src: canvas.toDataURL('image/jpeg', 0.9), width: W, height: H }, items }
+  const src = canvas.toDataURL('image/jpeg', 0.9)
+  canvas.width = 0
+  canvas.height = 0
+  cachedSample = { photo: { src, width: W, height: H }, items }
+  return cachedSample
 }

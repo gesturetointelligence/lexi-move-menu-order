@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { animate, motion, useMotionValue, useReducedMotion, useTransform } from 'motion/react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { animate, m, useMotionValue, useReducedMotion, useTransform } from 'motion/react'
 import { CARD_BG, MagicCard, fitCardText } from './MagicCard'
 import type { Geometry } from '../hooks/useGeometry'
 import { CARD_RADIUS, PAD } from '../lib/textLayout'
@@ -32,7 +32,7 @@ interface Props {
 
 export function Present({ g, texts, index, rectOf, onIndex, onClose }: Props) {
   const reduced = useReducedMotion()
-  const [closing, setClosing] = useState(false)
+  const [closingTarget, setClosingTarget] = useState<Rect | null>(null)
   const [origin] = useState(() => rectOf(index))
   const dragY = useMotionValue(0)
   const followY = useTransform(dragY, (v) => v * EXIT_RESISTANCE)
@@ -42,11 +42,15 @@ export function Present({ g, texts, index, rectOf, onIndex, onClose }: Props) {
 
   const text = texts[index] ?? ''
   const presentH = g.vh - g.safeTop - g.safeBottom
-  const presentFont = fitCardText(text, g.colW, presentH, true).fontSize
-  const cardFont = fitCardText(text, g.cardW, g.cardH).fontSize
-  const zoom0 = presentFont > 0 ? Math.min(1, cardFont / presentFont) : 1
+  const zoom0 = useMemo(() => {
+    const presentFont = fitCardText(text, g.colW, presentH, true).fontSize
+    const cardFont = fitCardText(text, g.cardW, g.cardH).fontSize
+    return presentFont > 0 ? Math.min(1, cardFont / presentFont) : 1
+  }, [text, g.colW, presentH, g.cardW, g.cardH])
 
-  const close = () => setClosing(true)
+  const close = () => {
+    setClosingTarget((prev) => prev ?? rectOf(index))
+  }
 
   const page = (dir: -1 | 1) => {
     const next = index + dir
@@ -57,27 +61,38 @@ export function Present({ g, texts, index, rectOf, onIndex, onClose }: Props) {
     onIndex(next)
   }
 
-  // Keep the screen awake while a card is up.
+  const actionsRef = useRef({ close, page })
+  actionsRef.current = { close, page }
+
+  // Keep the screen awake while a card is up (guarded against fast unmount / StrictMode).
   useEffect(() => {
+    let released = false
     let lock: WakeLockSentinel | null = null
-    navigator.wakeLock?.request('screen').then((l) => (lock = l)).catch(() => {})
+    navigator.wakeLock
+      ?.request('screen')
+      .then((l) => {
+        if (released) l.release().catch(() => {})
+        else lock = l
+      })
+      .catch(() => {})
     return () => {
+      released = true
       lock?.release().catch(() => {})
     }
   }, [])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close()
-      if (e.key === 'ArrowRight') page(1)
-      if (e.key === 'ArrowLeft') page(-1)
+      if (e.key === 'Escape') actionsRef.current.close()
+      if (e.key === 'ArrowRight') actionsRef.current.page(1)
+      if (e.key === 'ArrowLeft') actionsRef.current.page(-1)
     }
     let wheel = 1
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return
       e.preventDefault()
       wheel *= Math.exp(-e.deltaY / 100)
-      if (wheel < 0.9) close()
+      if (wheel < 0.9) actionsRef.current.close()
     }
     window.addEventListener('keydown', onKey)
     window.addEventListener('wheel', onWheel, { passive: false })
@@ -85,13 +100,13 @@ export function Present({ g, texts, index, rectOf, onIndex, onClose }: Props) {
       window.removeEventListener('keydown', onKey)
       window.removeEventListener('wheel', onWheel)
     }
-  })
+  }, [])
 
-  const target = closing ? rectOf(index) : null
+  const closing = closingTarget !== null
   const full = { left: 0, top: 0, width: g.colW, height: g.vh, borderRadius: 0 }
 
   return (
-    <motion.div
+    <m.div
       className="present"
       role="dialog"
       aria-modal="true"
@@ -103,10 +118,10 @@ export function Present({ g, texts, index, rectOf, onIndex, onClose }: Props) {
           : { left: origin.left, top: origin.top, width: origin.width, height: origin.height, borderRadius: CARD_RADIUS }
       }
       animate={
-        target
+        closingTarget
           ? reduced
             ? { opacity: 0 }
-            : { left: target.left, top: target.top, width: target.width, height: target.height, borderRadius: CARD_RADIUS }
+            : { left: closingTarget.left, top: closingTarget.top, width: closingTarget.width, height: closingTarget.height, borderRadius: CARD_RADIUS }
           : { ...full, opacity: 1 }
       }
       transition={reduced ? { duration: 0.01 } : { type: 'spring', visualDuration: 0.38, bounce: 0.12 }}
@@ -162,7 +177,7 @@ export function Present({ g, texts, index, rectOf, onIndex, onClose }: Props) {
         animate(dragY, 0, { duration: 0.2 })
       }}
     >
-      <motion.div
+      <m.div
         className="present-text"
         style={{ transformOrigin: '0% 0%' }}
         initial={reduced ? false : { scale: zoom0 }}
@@ -176,7 +191,7 @@ export function Present({ g, texts, index, rectOf, onIndex, onClose }: Props) {
           present
           style={{ background: 'transparent', paddingTop: PAD + g.safeTop }}
         />
-      </motion.div>
-    </motion.div>
+      </m.div>
+    </m.div>
   )
 }

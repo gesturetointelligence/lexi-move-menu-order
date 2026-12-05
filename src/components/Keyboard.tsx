@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 
 // An iPhone keyboard (dark), drawn so the play opens the way Magic does: a
 // blank card with the keyboard up. It types into the writing card. A physical
@@ -58,15 +58,25 @@ interface Props {
   onKey: (a: KeyAction) => void
 }
 
-export function Keyboard({ autoCaps, onKey }: Props) {
+export const Keyboard = memo(function Keyboard({ autoCaps, onKey }: Props) {
   const [shift, setShift] = useState(false)
   const [numbers, setNumbers] = useState(false)
-  const repeat = useRef<number | null>(null)
+  const repeatTimeout = useRef<number | null>(null)
+  const repeatInterval = useRef<number | null>(null)
   const caps = shift || autoCaps
 
-  useEffect(() => () => {
-    if (repeat.current) clearInterval(repeat.current)
-  }, [])
+  const clearRepeat = () => {
+    if (repeatTimeout.current !== null) {
+      clearTimeout(repeatTimeout.current)
+      repeatTimeout.current = null
+    }
+    if (repeatInterval.current !== null) {
+      clearInterval(repeatInterval.current)
+      repeatInterval.current = null
+    }
+  }
+
+  useEffect(() => clearRepeat, [])
 
   const press = (a: KeyAction) => {
     onKey(a)
@@ -84,26 +94,16 @@ export function Keyboard({ autoCaps, onKey }: Props) {
         e.preventDefault()
         opts.action()
         if (opts.repeat) {
-          const start = window.setTimeout(() => {
-            repeat.current = window.setInterval(opts.action, 90)
+          clearRepeat()
+          repeatTimeout.current = window.setTimeout(() => {
+            repeatTimeout.current = null
+            repeatInterval.current = window.setInterval(opts.action, 90)
           }, 450)
-          repeat.current = start
         }
       }}
-      onPointerUp={() => {
-        if (repeat.current) {
-          clearTimeout(repeat.current)
-          clearInterval(repeat.current)
-          repeat.current = null
-        }
-      }}
-      onPointerLeave={() => {
-        if (repeat.current) {
-          clearTimeout(repeat.current)
-          clearInterval(repeat.current)
-          repeat.current = null
-        }
-      }}
+      onPointerUp={opts.repeat ? clearRepeat : undefined}
+      onPointerLeave={opts.repeat ? clearRepeat : undefined}
+      onPointerCancel={opts.repeat ? clearRepeat : undefined}
     >
       {opts.children ?? label}
     </button>
@@ -144,4 +144,4 @@ export function Keyboard({ autoCaps, onKey }: Props) {
       </div>
     </div>
   )
-}
+})

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { AnimatePresence, animate, motion, useReducedMotion, useTransform } from 'motion/react'
+import { memo, useEffect, useRef, useState } from 'react'
+import { AnimatePresence, animate, m, useReducedMotion, useTransform } from 'motion/react'
 import type { MotionValue } from 'motion/react'
 import { KB_TIMING } from './CardCanvas'
 import { Keyboard } from './Keyboard'
@@ -65,7 +65,7 @@ interface Props {
   onDismiss: () => void
 }
 
-export function CaptureTray(props: Props) {
+export const CaptureTray = memo(function CaptureTray(props: Props) {
   const { width, height, safeBottom, kb, photo, source, items, reading, note } = props
   const reduced = useReducedMotion()
   const y = useTransform(kb, (v) => (1 - v) * height)
@@ -73,6 +73,7 @@ export function CaptureTray(props: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const fileRef = useRef<HTMLInputElement | null>(null)
   const drag = useRef<{ startY: number; scroll0: number; mode: 'none' | 'dismiss' | 'scroll'; last: { t: number; y: number }[] } | null>(null)
+  const pendingUrl = useRef<string | null>(null)
   const camera = props.input === 'camera'
   const { videoRef, status, error } = useCamera(camera && !photo && props.live)
   const [flash, setFlash] = useState(0)
@@ -90,13 +91,16 @@ export function CaptureTray(props: Props) {
     // The drawer owns its gestures: a pull down from the top is the dismiss,
     // anything else scrolls the photo (with momentum). The browser never pans it.
     let fling: { stop: () => void } | null = null
+    let mouseDragging = false
     const body = () => scrollRef.current
     const begin = (y: number) => {
       // The keyboard itself can't be dragged away; the cards (or Dismiss) take it down.
-      if (live.current.input === 'keyboard') return
+      if (live.current.input === 'keyboard') return false
       fling?.stop()
+      fling = null
       dragged.current = false
       drag.current = { startY: y, scroll0: body()?.scrollTop ?? 0, mode: 'none', last: [{ t: performance.now(), y }] }
+      return true
     }
     const move = (y: number, e: Event) => {
       const d = drag.current
@@ -146,28 +150,58 @@ export function CaptureTray(props: Props) {
         },
       })
     }
-    const ts = (e: TouchEvent) => begin(e.touches[0].clientY)
-    const tm = (e: TouchEvent) => move(e.touches[0].clientY, e)
-    const md = (e: PointerEvent) => e.pointerType === 'mouse' && begin(e.clientY)
-    const mm = (e: PointerEvent) => e.pointerType === 'mouse' && move(e.clientY, e)
-    const mu = (e: PointerEvent) => e.pointerType === 'mouse' && end()
+    const ts = (e: TouchEvent) => {
+      if (e.touches.length > 0) begin(e.touches[0].clientY)
+    }
+    const tm = (e: TouchEvent) => {
+      if (e.touches.length > 0) move(e.touches[0].clientY, e)
+    }
+    const mm = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse') move(e.clientY, e)
+    }
+    const stopMouse = () => {
+      if (!mouseDragging) return
+      mouseDragging = false
+      window.removeEventListener('pointermove', mm)
+      window.removeEventListener('pointerup', mu)
+      window.removeEventListener('pointercancel', mu)
+    }
+    const mu = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return
+      stopMouse()
+      end()
+    }
+    const md = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse' || !begin(e.clientY)) return
+      mouseDragging = true
+      window.addEventListener('pointermove', mm)
+      window.addEventListener('pointerup', mu, { passive: true })
+      window.addEventListener('pointercancel', mu, { passive: true })
+    }
     el.addEventListener('touchstart', ts, { passive: true })
     el.addEventListener('touchmove', tm, { passive: false })
-    el.addEventListener('touchend', end)
-    el.addEventListener('touchcancel', end)
-    el.addEventListener('pointerdown', md)
-    window.addEventListener('pointermove', mm)
-    window.addEventListener('pointerup', mu)
+    el.addEventListener('touchend', end, { passive: true })
+    el.addEventListener('touchcancel', end, { passive: true })
+    el.addEventListener('pointerdown', md, { passive: true })
     return () => {
+      fling?.stop()
+      stopMouse()
       el.removeEventListener('touchstart', ts)
       el.removeEventListener('touchmove', tm)
       el.removeEventListener('touchend', end)
       el.removeEventListener('touchcancel', end)
       el.removeEventListener('pointerdown', md)
-      window.removeEventListener('pointermove', mm)
-      window.removeEventListener('pointerup', mu)
     }
   }, [])
+  useEffect(
+    () => () => {
+      if (pendingUrl.current) {
+        URL.revokeObjectURL(pendingUrl.current)
+        pendingUrl.current = null
+      }
+    },
+    [],
+  )
   const swallowClickAfterDrag = (e: React.MouseEvent) => {
     if (kb.get() < 1 || dragged.current) {
       e.stopPropagation()
@@ -188,14 +222,25 @@ export function CaptureTray(props: Props) {
   }
 
   const pickFile = (file: File) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      if (typeof reader.result !== 'string') return
-      const img = new Image()
-      img.onload = () => props.onPhoto(downscale(img))
-      img.src = reader.result
+    if (pendingUrl.current) URL.revokeObjectURL(pendingUrl.current)
+    const url = URL.createObjectURL(file)
+    pendingUrl.current = url
+    const img = new Image()
+    const release = () => {
+      if (pendingUrl.current === url) pendingUrl.current = null
+      URL.revokeObjectURL(url)
     }
-    reader.readAsDataURL(file)
+    img.onload = () => {
+      try {
+        live.current.onPhoto(downscale(img))
+      } catch {
+        // Unreadable image; ignore cleanly.
+      } finally {
+        release()
+      }
+    }
+    img.onerror = release
+    img.src = url
   }
 
   const innerW = width
@@ -212,7 +257,7 @@ export function CaptureTray(props: Props) {
     : ''
 
   return (
-    <motion.div
+    <m.div
       className="tray"
       role="dialog"
       aria-label="Menu"
@@ -249,7 +294,7 @@ export function CaptureTray(props: Props) {
             )}
             <AnimatePresence>
               {flash > 0 && (
-                <motion.div
+                <m.div
                   key={flash}
                   className="tray-flash"
                   initial={{ opacity: 0.9 }}
@@ -292,10 +337,10 @@ export function CaptureTray(props: Props) {
           </div>
         ) : (
           <div className="tray-photo" style={{ width: innerW, height: photoH }}>
-            <img src={photo.src} alt="The menu" draggable={false} data-reading={reading || undefined} />
+            <img src={photo.src} alt="The menu" draggable={false} decoding="async" data-reading={reading || undefined} />
             {reading && !reduced && <div className="scan" aria-hidden="true" />}
             {items.map((item, i) => (
-              <motion.button
+              <m.button
                 key={item.id}
                 type="button"
                 className="hotspot"
@@ -323,6 +368,6 @@ export function CaptureTray(props: Props) {
 
         </>
       )}
-    </motion.div>
+    </m.div>
   )
-}
+})

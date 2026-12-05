@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { AnimatePresence, animate, motion, useMotionValue, useReducedMotion } from 'motion/react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, animate, m, useMotionValue, useReducedMotion } from 'motion/react'
 
 import { CaptureTray } from './components/CaptureTray'
 import type { ReadSource } from './components/CaptureTray'
@@ -71,11 +71,20 @@ export default function App() {
   const [wandMode, setWandMode] = useState<WandMode>({ kind: 'rewrite' })
   const [wandBusy, setWandBusy] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
+  const wandAbortRef = useRef<AbortController | null>(null)
+  const newThreadTimerRef = useRef<number | null>(null)
   const newThreading = useRef(false)
   const flightKey = useRef(0)
 
-  const shown = (writing ? [...cards, active] : cards).filter((c) => c.text)
+  const shown = useMemo(() => (writing ? [...cards, active] : cards).filter((c) => c.text), [writing, cards, active])
+  const shownTexts = useMemo(() => shown.map((s) => s.text), [shown])
   const dismissBlocked = cards.length === 0 && !active.text
+
+  // Keep latest values in a ref so callbacks stay referentially stable across keystrokes.
+  const latest = useRef({ active, cards, shown, wandMode, input, g, reduced })
+  latest.current = { active, cards, shown, wandMode, input, g, reduced }
+
+  const showToast = useCallback((text: string) => setToast({ key: Date.now(), text }), [])
 
   // ---- Reading the menu ----
   const start = useCallback(
@@ -107,19 +116,27 @@ export default function App() {
     start(p, 'sample', async (signal, add) => {
       const wait = (ms: number) =>
         new Promise<void>((res, rej) => {
-          const t = setTimeout(res, ms)
-          signal.addEventListener('abort', () => {
+          if (signal.aborted) {
+            rej(new DOMException('aborted', 'AbortError'))
+            return
+          }
+          const onAbort = () => {
             clearTimeout(t)
             rej(new DOMException('aborted', 'AbortError'))
-          })
+          }
+          const t = window.setTimeout(() => {
+            signal.removeEventListener('abort', onAbort)
+            res()
+          }, ms)
+          signal.addEventListener('abort', onAbort, { once: true })
         })
-      await wait(reduced ? 0 : 1200)
+      await wait(latest.current.reduced ? 0 : 1200)
       for (const item of sample) {
         add(item)
-        await wait(reduced ? 0 : 110)
+        await wait(latest.current.reduced ? 0 : 110)
       }
     })
-  }, [start, reduced])
+  }, [start])
 
   const handleRetake = useCallback(() => {
     abortRef.current?.abort()
@@ -130,54 +147,61 @@ export default function App() {
     setError(null)
   }, [])
 
-  useEffect(() => () => abortRef.current?.abort(), [])
+  useEffect(
+    () => () => {
+      abortRef.current?.abort()
+      wandAbortRef.current?.abort()
+      if (newThreadTimerRef.current !== null) clearTimeout(newThreadTimerRef.current)
+    },
+    [],
+  )
 
   // ---- A tap on the menu writes the card ----
-  const handleTapItem = useCallback(
-    (item: MenuItem, from: DOMRect) => {
-      navigator.vibrate?.(10)
-      const text = item.name
-      let cardId = active.id
-      if (active.text) {
-        // A commit: the card that's up goes to 1/3 above, a new card rises in
-        // its place, and the printed words land on it.
-        setCards((prev) => [...prev, active])
-        cardId = newId()
-      }
-      setActive({ id: cardId, text })
-      if (reduced) return
-      const fit = fitCardText(text, g.cardW, g.cardH)
-      flightKey.current += 1
-      setFlights((f) => [
-        ...f,
-        { key: flightKey.current, cardId, lines: fit.lines, fontSize: fit.fontSize, lineHeight: fit.lineHeight, from },
-      ])
-    },
-    [active, reduced, g.cardW, g.cardH],
-  )
+  const handleTapItem = useCallback((item: MenuItem, from: DOMRect) => {
+    navigator.vibrate?.(10)
+    const { active: cur, reduced: isReduced, g: geo } = latest.current
+    const text = item.name
+    let cardId = cur.id
+    if (cur.text) {
+      // A commit: the card that's up goes to 1/3 above, a new card rises in
+      // its place, and the printed words land on it.
+      setCards((prev) => [...prev, cur])
+      cardId = newId()
+    }
+    setActive({ id: cardId, text })
+    if (isReduced) return
+    const fit = fitCardText(text, geo.cardW, geo.cardH)
+    flightKey.current += 1
+    setFlights((f) => [
+      ...f,
+      { key: flightKey.current, cardId, lines: fit.lines, fontSize: fit.fontSize, lineHeight: fit.lineHeight, from },
+    ])
+  }, [])
 
   // ---- Swipe-up commit: the card goes, a blank one rises ----
   const handleCommit = useCallback(() => {
-    if (!active.text) return
-    setCards((prev) => [...prev, active])
+    const cur = latest.current.active
+    if (!cur.text) return
+    setCards((prev) => [...prev, cur])
     setActive({ id: newId(), text: '' })
     setInput('keyboard') // a new card opens on the keyboard, the default
-  }, [active])
+  }, [])
 
   // ---- The tray, like the keyboard ----
   const dismissTray = useCallback(() => {
-    if (cards.length === 0 && !active.text) {
+    const { active: cur, cards: committed } = latest.current
+    if (committed.length === 0 && !cur.text) {
       animate(kb, 1, KB_TIMING) // a lone empty card has no browse state
       return
     }
     // Leaving writing commits a card with text (MAGI-111); an empty one just recedes.
-    if (active.text) {
-      setCards((prev) => [...prev, active])
+    if (cur.text) {
+      setCards((prev) => [...prev, cur])
       setActive({ id: newId(), text: '' })
     }
     setWriting(false)
     animate(kb, 0, KB_TIMING)
-  }, [active, cards.length, kb])
+  }, [kb])
 
   const recallTray = useCallback(() => {
     setInput('keyboard')
@@ -192,6 +216,9 @@ export default function App() {
     animate(newX, 0, REVEAL_TIMING).then(() => {
       // Under full cover: reset in place, no navigation.
       abortRef.current?.abort()
+      wandAbortRef.current?.abort()
+      wandAbortRef.current = null
+      setWandBusy(false)
       setPhoto(null)
       setSource(null)
       setItems([])
@@ -207,12 +234,14 @@ export default function App() {
       setInput('keyboard')
       setWandMode({ kind: 'rewrite' })
       kb.set(1)
-      setTimeout(() => {
-        newX.set(g.colW) // release instantly: the revealed thread is the preview
+      if (newThreadTimerRef.current !== null) clearTimeout(newThreadTimerRef.current)
+      newThreadTimerRef.current = window.setTimeout(() => {
+        newThreadTimerRef.current = null
+        newX.set(latest.current.g.colW) // release instantly: the revealed thread is the preview
         newThreading.current = false
       }, NEW_THREAD_RESET_COVER_MS)
     })
-  }, [newX, kb, g.colW])
+  }, [newX, kb])
 
   // ---- Typing (the drawn keyboard, or a physical one) ----
   const handleKey = useCallback((a: KeyAction) => {
@@ -253,69 +282,85 @@ export default function App() {
   )
 
   const handleWandTap = useCallback(async () => {
-    if (wandMode.kind === 'camera') {
-      switchInput(input === 'camera' ? 'keyboard' : 'camera')
+    const { wandMode: mode, input: curInput, active: curActive } = latest.current
+    if (mode.kind === 'camera') {
+      switchInput(curInput === 'camera' ? 'keyboard' : 'camera')
       return
     }
-    const text = active.text
+    const text = curActive.text
     if (!text.trim()) return
-    const id = active.id
+    const id = curActive.id
+    wandAbortRef.current?.abort()
+    const ac = new AbortController()
+    wandAbortRef.current = ac
     setWandBusy(true)
     try {
       const res = await fetch(`${import.meta.env.BASE_URL}api/magic`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(
-          wandMode.kind === 'translate' ? { mode: 'translate', text, language: wandMode.lang } : { mode: 'rewrite', text },
+          mode.kind === 'translate' ? { mode: 'translate', text, language: mode.lang } : { mode: 'rewrite', text },
         ),
-      }).catch(() => null)
+        signal: ac.signal,
+      }).catch((err) => {
+        if (ac.signal.aborted) throw err
+        return null
+      })
+      if (ac.signal.aborted) return
       if (!res || res.status === 404) return showToast('Rewrite needs the dev server.')
       if (res.status === 503) return showToast('Add ANTHROPIC_API_KEY to .env.local')
-      const out = (await res.json()) as { text?: string; error?: string }
+      const out = (await res.json().catch(() => ({}))) as { text?: string; error?: string }
+      if (ac.signal.aborted) return
       if (out.text) setActive((c) => (c.id === id ? { ...c, text: out.text! } : c))
       else if (out.error === 'no-prompt') showToast("Rewrite needs Magic's prompt: a local lexi-magic clone.")
       else showToast(out.error === 'declined' ? "That didn't come out right. Your words are unchanged." : "Couldn't rewrite that just now.")
+    } catch {
+      // Aborted by unmount, new thread, or a newer tap.
     } finally {
-      setWandBusy(false)
+      if (wandAbortRef.current === ac) {
+        wandAbortRef.current = null
+        setWandBusy(false)
+      }
     }
-  }, [wandMode, input, active, switchInput])
+  }, [switchInput, showToast])
 
   // ---- Card actions ----
   const cardText = (id: string) => (id === active.id ? active.text : cards.find((c) => c.id === id)?.text ?? '')
 
-  const handleEdit = useCallback(
-    (id: string, text: string) => {
-      if (id === active.id) setActive((a) => ({ ...a, text }))
-      else setCards((prev) => prev.map((c) => (c.id === id ? { ...c, text } : c)))
-    },
-    [active.id],
-  )
+  const handleEdit = useCallback((id: string, text: string) => {
+    if (id === latest.current.active.id) setActive((a) => ({ ...a, text }))
+    else setCards((prev) => prev.map((c) => (c.id === id ? { ...c, text } : c)))
+  }, [])
 
-  const handleDissolved = useCallback(
-    (id: string) => {
-      setDissolving(null)
-      if (id === active.id) setActive({ id: newId(), text: '' })
-      else setCards((prev) => prev.filter((c) => c.id !== id))
-    },
-    [active.id],
-  )
+  const handleDelete = useCallback((id: string) => setDissolving(id), [])
+  const handleMenu = useCallback((id: string) => setMenuFor(id), [])
+  const handlePresent = useCallback((id: string) => {
+    const i = latest.current.shown.findIndex((c) => c.id === id)
+    if (i >= 0) setPresent(i)
+  }, [])
 
-  const showToast = (text: string) => setToast({ key: Date.now(), text })
+  const handleDissolved = useCallback((id: string) => {
+    setDissolving(null)
+    if (id === latest.current.active.id) setActive({ id: newId(), text: '' })
+    else setCards((prev) => prev.filter((c) => c.id !== id))
+  }, [])
+
   useEffect(() => {
     if (!toast) return
     const t = setTimeout(() => setToast(null), 1600)
     return () => clearTimeout(t)
   }, [toast])
 
-  const rectOf = (i: number): Rect => {
-    const id = shown[i]?.id
+  const rectOf = useCallback((i: number): Rect => {
+    const { shown: s, g: geo } = latest.current
+    const id = s[i]?.id
     const el = id ? document.querySelector(`[data-slot="${id}"]`) : null
     const r = el?.getBoundingClientRect()
-    if (!r) return { left: GAP, top: g.topY, width: g.cardW, height: g.cardH }
+    if (!r) return { left: GAP, top: geo.topY, width: geo.cardW, height: geo.cardH }
     // Screen space: the play's iPhone screen, not the browser viewport.
-    const top = Math.min(Math.max(r.top - g.oy, g.topY), g.vh - g.cardH - GAP)
-    return { left: r.left - g.ox, top, width: r.width, height: r.height }
-  }
+    const top = Math.min(Math.max(r.top - geo.oy, geo.topY), geo.vh - geo.cardH - GAP)
+    return { left: r.left - geo.ox, top, width: r.width, height: r.height }
+  }, [])
 
   const status = error ? ERRORS[error] : null
 
@@ -339,12 +384,9 @@ export default function App() {
         onDismiss={dismissTray}
         onRecall={recallTray}
         onEdit={handleEdit}
-        onDelete={(id) => setDissolving(id)}
-        onMenu={(id) => setMenuFor(id)}
-        onPresent={(id) => {
-          const i = shown.findIndex((c) => c.id === id)
-          if (i >= 0) setPresent(i)
-        }}
+        onDelete={handleDelete}
+        onMenu={handleMenu}
+        onPresent={handlePresent}
         dissolving={dissolving}
         onDissolved={handleDissolved}
       />
@@ -378,7 +420,7 @@ export default function App() {
       {flights.map((f) => {
         const s0 = Math.min(1, (f.from.height * 0.62) / f.lineHeight)
         return (
-          <motion.div
+          <m.div
             key={f.key}
             className="flight"
             style={{
@@ -391,12 +433,12 @@ export default function App() {
               transformOrigin: '0% 0%',
             }}
             initial={{
-              left: f.from.left - g.ox + 8,
-              top: f.from.top - g.oy + (f.from.height - f.lineHeight * s0) / 2,
+              x: f.from.left - g.ox + 8,
+              y: f.from.top - g.oy + (f.from.height - f.lineHeight * s0) / 2,
               scale: s0,
               opacity: 0.6,
             }}
-            animate={{ left: GAP + PAD, top: g.topY + PAD, scale: 1, opacity: 1 }}
+            animate={{ x: GAP + PAD, y: g.topY + PAD, scale: 1, opacity: 1 }}
             transition={{ type: 'spring', visualDuration: 0.5, bounce: 0.15 }}
             onAnimationComplete={() => setFlights((all) => all.filter((x) => x.key !== f.key))}
           >
@@ -405,7 +447,7 @@ export default function App() {
                 {line}
               </div>
             ))}
-          </motion.div>
+          </m.div>
         )
       })}
 
@@ -416,7 +458,7 @@ export default function App() {
           <Present
             key="present"
             g={g}
-            texts={shown.map((s) => s.text)}
+            texts={shownTexts}
             index={Math.min(present, shown.length - 1)}
             rectOf={rectOf}
             onIndex={setPresent}
@@ -453,7 +495,7 @@ export default function App() {
 
       <AnimatePresence>
         {toast && (
-          <motion.div
+          <m.div
             key={toast.key}
             className="toast"
             role="status"
@@ -462,7 +504,7 @@ export default function App() {
             exit={{ opacity: 0, y: -12 }}
           >
             {toast.text}
-          </motion.div>
+          </m.div>
         )}
       </AnimatePresence>
     </div>

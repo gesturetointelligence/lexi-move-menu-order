@@ -16,15 +16,19 @@ const IPHONE_H = 874
 // The drawer is keyboard-sized: CardPager's KB_SEED, the keyboard height it seeds with.
 export const KB_SEED = 336
 
+let safeAreaProbe: HTMLDivElement | null = null
+
 function readSafeArea() {
-  const probe = document.createElement('div')
-  probe.style.cssText =
-    'position:fixed;visibility:hidden;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)'
-  document.body.appendChild(probe)
-  const cs = getComputedStyle(probe)
+  if (!safeAreaProbe || !safeAreaProbe.isConnected) {
+    const probe = document.createElement('div')
+    probe.style.cssText =
+      'position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)'
+    document.body.appendChild(probe)
+    safeAreaProbe = probe
+  }
+  const cs = getComputedStyle(safeAreaProbe)
   const top = parseFloat(cs.paddingTop) || 0
   const bottom = parseFloat(cs.paddingBottom) || 0
-  probe.remove()
   return { top, bottom }
 }
 
@@ -41,6 +45,19 @@ export interface Geometry {
   cardW: number
   cardH: number
   step: number
+}
+
+function sameGeometry(a: Geometry, b: Geometry): boolean {
+  return (
+    a.ox === b.ox &&
+    a.oy === b.oy &&
+    a.colW === b.colW &&
+    a.vh === b.vh &&
+    a.safeTop === b.safeTop &&
+    a.safeBottom === b.safeBottom &&
+    a.cardW === b.cardW &&
+    a.cardH === b.cardH
+  )
 }
 
 function compute(): Geometry {
@@ -61,9 +78,24 @@ function compute(): Geometry {
 export function useGeometry(): Geometry {
   const [g, setG] = useState(compute)
   useEffect(() => {
-    const on = () => setG(compute())
-    window.addEventListener('resize', on)
-    return () => window.removeEventListener('resize', on)
+    let raf = 0
+    const on = () => {
+      if (raf) return
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        setG((prev) => {
+          const next = compute()
+          return sameGeometry(prev, next) ? prev : next
+        })
+      })
+    }
+    window.addEventListener('resize', on, { passive: true })
+    window.addEventListener('orientationchange', on, { passive: true })
+    return () => {
+      if (raf) cancelAnimationFrame(raf)
+      window.removeEventListener('resize', on)
+      window.removeEventListener('orientationchange', on)
+    }
   }, [])
   return g
 }

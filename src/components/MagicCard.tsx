@@ -1,4 +1,4 @@
-import { forwardRef, useMemo } from 'react'
+import { forwardRef, memo, useMemo } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { BUTTON_ZONE, CARD_FONT, CARD_FONT_WEIGHT, CARD_RADIUS, MAX_FONT, PAD, layoutCardText } from '../lib/textLayout'
 
@@ -38,39 +38,41 @@ interface Props {
  * fitted to the card and never truncated. Cards are laid out in real points;
  * the app has two sizes, the card and the presented card.
  */
-export const MagicCard = forwardRef<HTMLDivElement, Props>(function MagicCard(
-  { text, width, height, present = false, caret = false, style, className, children },
-  ref,
-) {
-  const layout = useMemo(() => fitCardText(text, width, height, present), [text, width, height, present])
+export const MagicCard = memo(
+  forwardRef<HTMLDivElement, Props>(function MagicCard(
+    { text, width, height, present = false, caret = false, style, className, children },
+    ref,
+  ) {
+    const layout = useMemo(() => fitCardText(text, width, height, present), [text, width, height, present])
 
-  return (
-    <div
-      ref={ref}
-      className={`magic-card${className ? ` ${className}` : ''}`}
-      style={{
-        width,
-        height,
-        borderRadius: present ? 0 : CARD_RADIUS,
-        padding: PAD,
-        background: CARD_BG,
-        color: CARD_INK,
-        fontFamily: CARD_FONT,
-        fontWeight: CARD_FONT_WEIGHT,
-        fontSize: layout.fontSize,
-        lineHeight: `${layout.lineHeight}px`,
-        ...style,
-      }}
-    >
-      {layout.lines.map((line, i) => (
-        <div key={i} className="magic-line">
-          {line}
-        </div>
-      ))}
-      {caret && text.length === 0 && (
-        <span className="caret" style={{ height: layout.lineHeight * 0.8 }} aria-hidden="true" />
-      )}
-      {children}
-    </div>
-  )
-})
+    return (
+      <div
+        ref={ref}
+        className={`magic-card${className ? ` ${className}` : ''}`}
+        style={{
+          width,
+          height,
+          borderRadius: present ? 0 : CARD_RADIUS,
+          padding: PAD,
+          background: CARD_BG,
+          color: CARD_INK,
+          fontFamily: CARD_FONT,
+          fontWeight: CARD_FONT_WEIGHT,
+          fontSize: layout.fontSize,
+          lineHeight: `${layout.lineHeight}px`,
+          ...style,
+        }}
+      >
+        {layout.lines.map((line, i) => (
+          <div key={i} className="magic-line">
+            {line}
+          </div>
+        ))}
+        {caret && text.length === 0 && (
+          <span className="caret" style={{ height: layout.lineHeight * 0.8 }} aria-hidden="true" />
+        )}
+        {children}
+      </div>
+    )
+  }),
+)

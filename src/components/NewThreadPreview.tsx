@@ -1,4 +1,5 @@
-import { motion } from 'motion/react'
+import { memo } from 'react'
+import { m } from 'motion/react'
 import type { MotionValue } from 'motion/react'
 import { MagicCard } from './MagicCard'
 import { GAP } from '../hooks/useGeometry'
@@ -20,13 +21,13 @@ export function commitsNewThread(slidIn: number, screenWidth: number, velocityX:
   return slidIn > screenWidth * NEW_THREAD_COMMIT_FRACTION || velocityX < -NEW_THREAD_FLICK_VELOCITY
 }
 
-export function NewThreadPreview({ g, x }: { g: Geometry; x: MotionValue<number> }) {
+export const NewThreadPreview = memo(function NewThreadPreview({ g, x }: { g: Geometry; x: MotionValue<number> }) {
   return (
-    <motion.div className="new-thread" aria-hidden="true" style={{ x }}>
+    <m.div className="new-thread" aria-hidden="true" style={{ x }}>
       <div style={{ position: 'absolute', top: g.topY, left: GAP }}>
         <MagicCard text="" width={g.cardW} height={g.cardH} caret />
       </div>
       <div className="new-thread-drawer" style={{ height: g.trayBlock }} />
-    </motion.div>
+    </m.div>
   )
-}
+})

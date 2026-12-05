@@ -56,9 +56,19 @@ interface Body {
   height: number
 }
 
+const MAX_BODY_BYTES = 10 * 1024 * 1024 // 10 MB cap for base64 JPEG payload
+
+class PayloadTooLargeError extends Error {}
+
 async function readBody(req: IncomingMessage): Promise<Body> {
   const chunks: Buffer[] = []
-  for await (const c of req) chunks.push(c as Buffer)
+  let total = 0
+  for await (const c of req) {
+    const buf = c as Buffer
+    total += buf.byteLength
+    if (total > MAX_BODY_BYTES) throw new PayloadTooLargeError()
+    chunks.push(buf)
+  }
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Body
 }
 
@@ -68,14 +78,17 @@ async function readBody(req: IncomingMessage): Promise<Body> {
  * light up on the photo one by one.
  */
 export function readMenuHandler(env: Record<string, string>) {
+  const apiKey = env.ANTHROPIC_API_KEY
+  const client = apiKey ? new Anthropic({ apiKey }) : null
+  const effort = (['low', 'medium', 'high'] as const).find((e) => e === env.MENU_EFFORT) ?? 'low'
+
   return async (req: IncomingMessage, res: ServerResponse) => {
     if (req.method !== 'POST') {
       res.statusCode = 405
       res.end()
       return
     }
-    const apiKey = env.ANTHROPIC_API_KEY
-    if (!apiKey) {
+    if (!client) {
       res.statusCode = 503
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ error: 'no-key' }))
@@ -85,14 +98,23 @@ export function readMenuHandler(env: Record<string, string>) {
     let body: Body
     try {
       body = await readBody(req)
-    } catch {
+    } catch (err) {
+      res.statusCode = err instanceof PayloadTooLargeError ? 413 : 400
+      res.end()
+      return
+    }
+    if (
+      typeof body?.image !== 'string' ||
+      !body.image ||
+      typeof body.width !== 'number' ||
+      typeof body.height !== 'number' ||
+      body.width <= 0 ||
+      body.height <= 0
+    ) {
       res.statusCode = 400
       res.end()
       return
     }
-
-    const effort = (['low', 'medium', 'high'] as const).find((e) => e === env.MENU_EFFORT) ?? 'low'
-    const client = new Anthropic({ apiKey })
 
     res.statusCode = 200
     res.setHeader('content-type', 'text/plain; charset=utf-8')
@@ -125,14 +147,21 @@ export function readMenuHandler(env: Record<string, string>) {
           },
         ],
       })
-      stream.on('text', (delta) => res.write(delta))
-      req.on('close', () => stream.abort())
+      stream.on('text', (delta) => {
+        if (!res.writableEnded) res.write(delta)
+      })
+      res.on('close', () => {
+        if (!res.writableEnded) stream.abort()
+      })
       const final = await stream.finalMessage()
-      if (final.stop_reason === 'refusal' || final.stop_reason === 'max_tokens') {
-        res.write(`\n\u0000${final.stop_reason}`)
+      if (!res.writableEnded) {
+        if (final.stop_reason === 'refusal' || final.stop_reason === 'max_tokens') {
+          res.write(`\n\u0000${final.stop_reason}`)
+        }
+        res.end()
       }
-      res.end()
     } catch (err) {
+      if (res.writableEnded) return
       if (err instanceof Anthropic.AuthenticationError) {
         res.end('\n\u0000bad-key')
       } else if (err instanceof Anthropic.RateLimitError) {

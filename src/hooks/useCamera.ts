@@ -16,6 +16,12 @@ export function useCamera(active: boolean) {
   useEffect(() => {
     if (!active) return
 
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError('Camera is unavailable in this browser or context.')
+      setStatus('error')
+      return
+    }
+
     let cancelled = false
     setStatus('starting')
     setError(null)

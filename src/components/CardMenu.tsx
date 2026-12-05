@@ -1,4 +1,4 @@
-import { motion, useReducedMotion } from 'motion/react'
+import { m, useReducedMotion } from 'motion/react'
 
 // The card's hold menu, as Magic ships it: Share card, Copy text, Delete, Cancel.
 
@@ -13,7 +13,7 @@ export function CardMenu({ onShare, onCopy, onDelete, onCancel }: Props) {
   const reduced = useReducedMotion()
   const spring = { type: 'spring' as const, visualDuration: 0.3, bounce: 0.1 }
   return (
-    <motion.div
+    <m.div
       className="sheet-backdrop"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -22,7 +22,7 @@ export function CardMenu({ onShare, onCopy, onDelete, onCancel }: Props) {
       transition={{ duration: 0.18 }}
       onClick={onCancel}
     >
-      <motion.div
+      <m.div
         className="sheet"
         role="menu"
         onClick={(e) => e.stopPropagation()}
@@ -39,7 +39,7 @@ export function CardMenu({ onShare, onCopy, onDelete, onCancel }: Props) {
         <div className="sheet-group">
           <button type="button" className="strong" onClick={onCancel}>Cancel</button>
         </div>
-      </motion.div>
-    </motion.div>
+      </m.div>
+    </m.div>
   )
 }
